@@ -1,0 +1,129 @@
+name: Build ESP32-S3-CAM MicroPython Firmware
+
+on:
+  workflow_dispatch:  # 手动触发
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v3
+      with:
+        submodules: recursive
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.10'
+    
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y git wget flex bison gperf python3 python3-pip python3-setuptools cmake ninja-build ccache libffi-dev libssl-dev dfu-util libusb-1.0-0
+    
+    - name: Install ESP-IDF
+      run: |
+        git clone --recursive https://github.com/espressif/esp-idf.git
+        cd esp-idf
+        ./install.sh esp32s3
+        . ./export.sh
+    
+    - name: Clone MicroPython
+      run: |
+        git clone --recursive https://github.com/micropython/micropython.git
+        cd micropython
+        make -C mpy-cross
+    
+    - name: Create ESP32-S3-CAM board definition
+      run: |
+        cd micropython/ports/esp32
+        mkdir -p boards/ESP32_S3_CAM
+        
+        # 创建板级头文件
+        cat > boards/ESP32_S3_CAM/board.h << 'EOF'
+#ifndef MICROPY_INCLUDED_ESP32_BOARDS_ESP32_S3_CAM_BOARD_H
+#define MICROPY_INCLUDED_ESP32_BOARDS_ESP32_S3_CAM_BOARD_H
+
+#define MICROPY_HW_BOARD_NAME "ESP32-S3-CAM"
+#define MICROPY_HW_MCU_NAME "ESP32S3"
+
+// PSRAM配置
+#define BOARD_HAS_PSRAM
+#define MICROPY_HW_PSRAM_SIZE (16 * 1024 * 1024)
+#define MICROPY_HW_PSRAM_CS   10
+
+// Flash配置
+#define MICROPY_HW_FLASH_SIZE (8 * 1024 * 1024)
+
+// 启用摄像头
+#define MICROPY_PY_CAMERA (1)
+
+// 启用功能
+#define MICROPY_HW_ENABLE_SDCARD (1)
+#define MICROPY_HW_ENABLE_WIFI (1)
+#define MICROPY_HW_ENABLE_BLUETOOTH (0)
+
+#endif
+EOF
+        
+        # 创建板级Makefile
+        cat > boards/ESP32_S3_CAM/mpconfigboard.mk << 'EOF'
+# ESP32-S3-CAM 配置
+
+MCU = esp32s3
+BOARD = ESP32_S3_CAM
+
+# Flash设置
+FLASH_SIZE = 8MB
+FLASH_MODE = qio
+FLASH_FREQ = 80m
+
+# PSRAM设置
+BOARD_HAS_PSRAM = yes
+PSRAM_SIZE = 16MB
+PSRAM_MODE = qio
+PSRAM_FREQ = 80m
+
+# 分区表
+PARTITION_TABLE = partitions_8mb.csv
+
+# 功能启用
+ENABLE_CAMERA = 1
+ENABLE_PSRAM = 1
+ENABLE_WIFI = 1
+ENABLE_BLUETOOTH = 0
+ENABLE_SDCARD = 1
+
+# 优化选项
+CFLAGS += -DCONFIG_SPIRAM_USE_MALLOC=1
+CFLAGS += -DCONFIG_SPIRAM_USE_CAPS_ALLOC=1
+CFLAGS += -DCONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=16384
+EOF
+        
+        # 创建分区表
+        cat > boards/ESP32_S3_CAM/partitions_8mb.csv << 'EOF'
+# Name,   Type, SubType, Offset,  Size, Flags
+nvs,      data, nvs,     0x9000,  0x6000,
+phy_init, data, phy,     0xf000,  0x1000,
+factory,  app,  factory, 0x10000, 0x300000,
+storage,  data, spiffs,  0x310000, 0x100000,
+ota_0,    app,  ota_0,   0x410000, 0x300000,
+ota_1,    app,  ota_1,   0x710000, 0x300000,
+EOF
+    
+    - name: Build firmware
+      run: |
+        cd micropython/ports/esp32
+        source ../../../esp-idf/export.sh
+        make BOARD=ESP32_S3_CAM USER_C_MODULES=../../../examples/camera/micropython.cmake clean
+        make BOARD=ESP32_S3_CAM USER_C_MODULES=../../../examples/camera/micropython.cmake -j4
+    
+    - name: Upload firmware artifact
+      uses: actions/upload-artifact@v3
+      with:
+        name: esp32-s3-cam-firmware
+        path: micropython/ports/esp32/build-ESP32_S3_CAM/firmware.bin
